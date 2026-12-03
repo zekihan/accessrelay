@@ -57,3 +57,55 @@ func TestGatehouseDecode(t *testing.T) {
 		t.Fatalf("parse refusal record=%+v operational=%v error=%v", got, operational, err)
 	}
 }
+
+func TestGatehouseTruncatedAccess(t *testing.T) {
+	const access = `{"time":"2026-10-01T00:01:00.123456789Z","request_id":"18ebf01956c40000-1","listener":8443,"status":200,"bytes_out":42,"duration_ms":3.125}`
+	for end := 1; end < len(access); end++ {
+		_, _, operational, err := gatehouseCLF(access[:end])
+		if err == nil || err.Error() != "invalid_record" || operational {
+			t.Fatalf("cut at byte %d: operational=%v error=%v", end, operational, err)
+		}
+	}
+}
+
+func TestGatehouseAccessDiscriminator(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		message     string
+		operational bool
+		invalid     bool
+	}{
+		{
+			name:    "reordered access",
+			message: ` { "status":200,"listener":8443,"request\u005fid":"old-id","time":"2026-10-01T00:01:00Z" }`,
+		},
+		{
+			name:    "reordered malformed access",
+			message: ` { "listener":8443,"request\u005fid":"old-id","time":`,
+			invalid: true,
+		},
+		{
+			name:        "text diagnostic with field name",
+			message:     `time=2026-10-01T00:01:00Z level=WARN msg="ignoring request_id field"`,
+			operational: true,
+		},
+		{
+			name:        "JSON diagnostic with nested field name",
+			message:     `{"time":"2026-10-01T00:01:00Z","level":"INFO","msg":"listener started","context":{"request_id":"other"}}`,
+			operational: true,
+		},
+		{
+			name:        "malformed diagnostic with nested field name",
+			message:     `{"time":"2026-10-01T00:01:00Z","level":"INFO","context":{"request_id":"other"},"msg":`,
+			operational: true,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, _, operational, err := gatehouseCLF(test.message)
+			if operational != test.operational || (err != nil) != test.invalid ||
+				(err != nil && err.Error() != "invalid_record") {
+				t.Fatalf("operational=%v error=%v", operational, err)
+			}
+		})
+	}
+}
