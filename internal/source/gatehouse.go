@@ -40,10 +40,13 @@ type gatehouseIdentity struct {
 func gatehouseCLF(message string) (string, string, bool, error) {
 	var entry gatehouseRecord
 	decodeErr := json.Unmarshal([]byte(message), &entry)
+	invalid := errors.New("invalid_record")
 	if entry.RequestID == nil {
+		if decodeErr != nil && malformedGatehouseAccess(message) {
+			return "", "", false, invalid
+		}
 		return "", "", true, nil
 	}
-	invalid := errors.New("invalid_record")
 	var id string
 	if decodeErr != nil || !validUnicodeEscapes([]byte(message)) ||
 		json.Unmarshal(entry.RequestID, &id) != nil || id == "" ||
@@ -89,6 +92,50 @@ func gatehouseCLF(message string) (string, string, bool, error) {
 		strconv.FormatFloat(entry.DurationMS, 'f', 3, 64),
 	)
 	return line, entry.Route, false, nil
+}
+
+func malformedGatehouseAccess(message string) bool {
+	message = strings.TrimSpace(message)
+	if !strings.HasPrefix(message, "{") {
+		return false
+	}
+
+	// Gatehouse serve modes emit access JSON starting with time then request_id.
+	// Their operational emitters write text, so even a cut within the opening
+	// fields distinguishes the native access prefix from those diagnostics.
+	const opening = `{"time":"`
+	const secondField = `,"request_id"`
+	if strings.HasPrefix(opening, message) {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(message, opening); ok {
+		_, afterTime, complete := strings.Cut(rest, `"`)
+		if !complete || strings.HasPrefix(secondField, afterTime) ||
+			strings.HasPrefix(afterTime, secondField) {
+			return true
+		}
+	}
+
+	// Unmarshal leaves the entire struct unset on a syntax error. Read any
+	// intact top-level keys to recognize reordered or escaped request_id keys.
+	decoder := json.NewDecoder(strings.NewReader(message))
+	if _, err := decoder.Token(); err != nil {
+		return false
+	}
+	for decoder.More() {
+		token, err := decoder.Token()
+		if err != nil {
+			return false
+		}
+		if key, ok := token.(string); ok && strings.EqualFold(key, "request_id") {
+			return true
+		}
+		var value json.RawMessage
+		if decoder.Decode(&value) != nil {
+			return false
+		}
+	}
+	return false
 }
 
 func quoteCLF(value string) string {

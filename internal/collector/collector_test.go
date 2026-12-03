@@ -67,7 +67,7 @@ func newFixture(t *testing.T) *fixture {
 	return newFixtureWithRuntimeDir(t, "runtime")
 }
 
-func newFixtureWithRuntimeDir(t *testing.T, runtimeDir string) *fixture {
+func newFixtureWithRuntimeDir(t *testing.T, runtimeDir string, inputs ...config.Input) *fixture {
 	t.Helper()
 	f := &fixture{r: &consumer{}, now: time.Date(2026, time.October, 1, 0, 10, 0, 0, time.UTC)}
 	f.backend = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -89,6 +89,7 @@ func newFixtureWithRuntimeDir(t *testing.T, runtimeDir string) *fixture {
 	c.RuntimeDir = filepath.Join(root, runtimeDir)
 	c.ConnectionFile = filepath.Join(root, "connection.json")
 	c.Collection.Source.Cluster = "fixture"
+	c.Collection.Sources = inputs
 	c.Collection.ReconciliationInterval = "1s"
 	c.Report.HistoryDays = 1
 	raw, _ := json.Marshal(map[string]string{"url": f.backend.URL})
