@@ -13,7 +13,7 @@ ADD --checksum=sha256:3aef5f6d5061decc6fc4946339b3a61b170bd256f80b4e861194b095df
 RUN chmod 0644 /goaccess-source.tar.gz && \
     tar -xOf /goaccess-source.tar.gz goaccess-1.12/COPYING > /GoAccess-MIT.txt
 
-FROM docker.io/allinurl/goaccess:1.12@sha256:9e6dfd4abce94bd7c2907c1840b7b35f666587d56b24ffbb930b4782a87ea172
+FROM docker.io/allinurl/goaccess:1.13@sha256:8b8851a9308949fa1349bfb0bca6eec1bfb7dae1e5bb5d4b0f165560d43f5516
 RUN apk upgrade --no-cache musl musl-utils
 COPY --from=build /accessrelay /accessrelay
 COPY --from=build /goaccess-source.tar.gz /usr/share/accessrelay/goaccess/source-1.12.tar.gz
