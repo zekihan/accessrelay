@@ -1,10 +1,10 @@
 module github.com/zekihan/accessrelay
 
-go 1.27.4
+go 1.27.5
 
 require (
 	github.com/zekihan/go-commons v1.4.2
-	golang.org/x/sys v0.50.0
+	golang.org/x/sys v0.51.0
 	modernc.org/sqlite v1.64.0
 )
 
