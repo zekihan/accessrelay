@@ -2,7 +2,7 @@
 
 Collect Traefik access logs from VictoriaLogs, retain them in SQLite, supervise
 GoAccess, and serve its HTML and WebSocket reports from one application image.
-GoAccess 1.12 remains the report renderer. Accessrelay owns collection, replay,
+GoAccess 1.13.1 remains the report renderer. Accessrelay owns collection, replay,
 process supervision and HTTP serving.
 
 | endpoint | behavior |
@@ -42,7 +42,7 @@ Configure that URL for the address used by report viewers. Clients without an
 Origin header remain supported; origin validation does not replace authentication.
 
 For a standalone process, supply `--config /path/accessrelay.json` using
-[the example configuration](examples/config.json). GoAccess 1.12 must be on
+[the example configuration](examples/config.json). GoAccess 1.13.1 must be on
 `PATH`, or set `goaccessBinary`. Use `--validate` to check configuration without
 opening the database and `--version` to print the version. The container
 bundles GoAccess and its dependencies; startup downloads nothing.

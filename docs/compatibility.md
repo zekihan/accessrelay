@@ -5,7 +5,7 @@ This release ports `charts/goaccess` from `zekihan/argocd` revision
 launcher and Nginx configuration in `tests/legacy/` are executable compatibility
 fixtures, retain Apache-2.0 attribution, and are not runtime components.
 
-GoAccess remains pinned to 1.12 and the inherited multi-platform runtime image
+GoAccess is pinned to 1.13.1 by its multi-platform image index
 digest. The image build verifies the matching source archive SHA-256. GoAccess
 uses TRAEFIKCLF, UTC, `persist true`, `restore false`, loopback port 7890, the same
 report defaults, and the inherited browser classifications. Deployment-specific
