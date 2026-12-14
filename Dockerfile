@@ -9,14 +9,14 @@ COPY cmd ./cmd
 COPY internal ./internal
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w -X main.version=$VERSION" -o /accessrelay ./cmd/accessrelay
-ADD --checksum=sha256:3aef5f6d5061decc6fc4946339b3a61b170bd256f80b4e861194b095df83ec86 https://tar.goaccess.io/goaccess-1.12.tar.gz /goaccess-source.tar.gz
+ADD --checksum=sha256:52d4ccaecba4d17342f5c2eb7a89f1ba23b3218289d79f598497d0b36feeeaaf https://tar.goaccess.io/goaccess-1.13.1.tar.gz /goaccess-source.tar.gz
 RUN chmod 0644 /goaccess-source.tar.gz && \
-    tar -xOf /goaccess-source.tar.gz goaccess-1.12/COPYING > /GoAccess-MIT.txt
+    tar -xOf /goaccess-source.tar.gz goaccess-1.13.1/COPYING > /GoAccess-MIT.txt
 
-FROM docker.io/allinurl/goaccess:1.13@sha256:8b8851a9308949fa1349bfb0bca6eec1bfb7dae1e5bb5d4b0f165560d43f5516
+FROM docker.io/allinurl/goaccess:1.13.1@sha256:b0f7250bfbee86f96a11d16902b4d59c6e5ac5e84f34ac548c8bf5aa6159dfdb
 RUN apk upgrade --no-cache musl musl-utils
 COPY --from=build /accessrelay /accessrelay
-COPY --from=build /goaccess-source.tar.gz /usr/share/accessrelay/goaccess/source-1.12.tar.gz
+COPY --from=build /goaccess-source.tar.gz /usr/share/accessrelay/goaccess/source-1.13.1.tar.gz
 COPY --from=build /GoAccess-MIT.txt /usr/share/accessrelay/goaccess/LICENSE
 COPY LICENSE NOTICE LICENSES /usr/share/accessrelay/licenses/
 USER 1000:1000
