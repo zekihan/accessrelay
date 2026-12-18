@@ -18,6 +18,16 @@
       "automerge": false
     },
     {
+      "description": "Keep action version inputs as release tags",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "matchDepTypes": [
+        "uses-with"
+      ],
+      "pinDigests": false
+    },
+    {
       "description": "The bundled GoAccess source tarball and its checksum in the Dockerfile must be updated by hand with the image; CI fails until they match",
       "matchDatasources": [
         "docker"
