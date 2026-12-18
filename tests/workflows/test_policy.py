@@ -71,8 +71,13 @@ jobs:
         config = json.loads(next(ROOT.glob("renovate.json*")).read_text())
         rules = [rule for rule in config["packageRules"] if "github-actions" in rule.get("matchManagers", [])]
         self.assertTrue(rules)
-        self.assertTrue(rules[-1]["pinDigests"])
-        self.assertFalse(rules[-1]["automerge"])
+        pin = next(rule for rule in rules if "matchDepTypes" not in rule)
+        self.assertTrue(pin["pinDigests"])
+        self.assertFalse(pin["automerge"])
+        override = rules[-1]
+        self.assertIs(rules.index(override) > rules.index(pin), True)
+        self.assertEqual(override["matchDepTypes"], ["uses-with"])
+        self.assertIs(override["pinDigests"], False)
 
     def test_version_comments_remain_reviewable(self):
         for path in (ROOT / ".github/workflows").glob("*.y*ml"):
