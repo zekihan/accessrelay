@@ -97,10 +97,7 @@ func (s *Store) PurgeEvents(
 	if err = tx.Commit(); err != nil {
 		return removed, storageError(ctx, "database_transaction")
 	}
-	if _, err = s.DB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
-		return removed, storageError(ctx, "database_checkpoint")
-	}
-	return removed, nil
+	return removed, s.truncateWAL(ctx)
 }
 
 func (s *Store) matchingEvents(

@@ -132,6 +132,9 @@ complete report stays available while the collector rebuilds from SQLite.
   the minimum size require increasing limits or fixing the backend/record.
 - `database_transaction`, `database_integrity`, `database_format`: retain the
   store, check filesystem health, and use an isolated backup for diagnosis.
+- `database_checkpoint`: SQLite could not finish truncating the WAL. An active
+  reader can hold an older snapshot. Committed deletions remain in effect and
+  the collector retries retention before rebuilding the replay.
 - `database_limit`, `runtime_limit`, `storage_reserve`: expand volume/limits or
   reduce report history after considering retained data requirements. Collection
   stops committing under pressure; the last report stays available.

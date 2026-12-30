@@ -446,12 +446,21 @@ func (s *Store) Prune(
 		return removed, storageError(ctx, "database_transaction")
 	}
 	checkpoint := telemetry.Start("retention_checkpoint")
-	_, err = s.DB.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	err = s.truncateWAL(ctx)
 	checkpoint.Finish(err == nil)
-	if err != nil {
-		return removed, storageError(ctx, "database_checkpoint")
+	return removed, err
+}
+
+func (s *Store) truncateWAL(ctx context.Context) error {
+	// A reader blocking truncation sets the first result column instead of
+	// returning a SQL error. The deletion batches have already committed.
+	var busy, frames, checkpointed int64
+	err := s.DB.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).
+		Scan(&busy, &frames, &checkpointed)
+	if err != nil || busy != 0 || frames != checkpointed {
+		return storageError(ctx, "database_checkpoint")
 	}
-	return removed, nil
+	return nil
 }
 
 func storageError(ctx context.Context, code string) error {

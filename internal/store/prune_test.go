@@ -2,11 +2,71 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestBusyCheckpointKeepsCommittedDeletionsAndRetries(t *testing.T) {
+	for _, action := range []string{"retention", "exclusion"} {
+		t.Run(action, func(t *testing.T) {
+			s := replayFixture(t)
+			if _, err := s.DB.Exec("PRAGMA busy_timeout=10"); err != nil {
+				t.Fatal(err)
+			}
+			// A separate reader can retain the pre-deletion WAL snapshot.
+			reader, err := sql.Open("sqlite", s.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer reader.Close()
+			tx, err := reader.BeginTx(t.Context(), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			var n int
+			if err := tx.QueryRow("SELECT COUNT(*) FROM events").Scan(&n); err != nil || n != 2 {
+				t.Fatal(n, err)
+			}
+			const cutoff = 1000000001
+			var removed int64
+			if action == "retention" {
+				removed, err = s.Prune(t.Context(), cutoff, nil)
+			} else {
+				removed, err = s.PurgeEvents(
+					t.Context(),
+					func(_, message string) bool { return message == "earlier" },
+					"excluded_routers", []string{"fixture"}, nil,
+				)
+			}
+			if removed != 1 || err == nil || err.Error() != "database_checkpoint" {
+				t.Errorf(
+					"removed=%d err=%v, want one deletion and database_checkpoint",
+					removed,
+					err,
+				)
+			}
+			if events, copies, err := s.Counts(); err != nil || events != 1 || copies != 3 {
+				t.Fatalf("events=%d copies=%d err=%v", events, copies, err)
+			}
+			if err := tx.Rollback(); err != nil {
+				t.Fatal(err)
+			}
+			removed, err = s.Prune(t.Context(), cutoff, nil)
+			if removed != 0 || err != nil {
+				t.Fatalf("retry removed=%d err=%v", removed, err)
+			}
+			wal, err := os.Stat(s.Path + "-wal")
+			if err != nil || wal.Size() != 0 {
+				t.Fatalf("retry did not truncate WAL: %v, %v", wal, err)
+			}
+		})
+	}
+}
 
 func retentionFixture(t *testing.T) *Store {
 	t.Helper()
