@@ -117,8 +117,10 @@ separate slow database checks, retention, replay writes and renderer startup.
 
 Full and incremental replay use a bounded 256KiB output buffer. The buffer must
 flush successfully before the caller syncs the file and advances its exported
-sequence or starts the renderer. A failed replay remains disposable and is
-rebuilt from SQLite; collection cursor and multiplicity semantics are unchanged.
+sequence. Changes collected during the initial parse stay in SQLite until the
+renderer publishes its first snapshot. A failed append stops the renderer and
+discards its exit report, which can reflect only part of a window. The last
+complete report stays available while the collector rebuilds from SQLite.
 
 - `source_mismatch`: restore a bound cluster, namespace, container and format.
   Use separate state for an unrelated source.

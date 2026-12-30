@@ -45,8 +45,9 @@ func (r *consumer) Stop(_ context.Context) error {
 	r.ready = false
 	return nil
 }
-func (r *consumer) NeedsReplay() bool  { return r.generation == "" }
-func (r *consumer) Generation() string { return r.generation }
+func (r *consumer) Discard(ctx context.Context) error { return r.Stop(ctx) }
+func (r *consumer) NeedsReplay() bool                 { return r.generation == "" }
+func (r *consumer) Generation() string                { return r.generation }
 func (r *consumer) Snapshot() renderer.Snapshot {
 	return renderer.Snapshot{Ready: r.ready, Running: r.ready}
 }

@@ -122,6 +122,34 @@ func TestStopPublishesOnlyCompleteFinalReport(t *testing.T) {
 	}
 }
 
+func TestDiscardSkipsCompleteExitReport(t *testing.T) {
+	r := newTestRenderer(t)
+	const previous = "<html><body>previous</body></html>"
+	if err := os.WriteFile(r.ReportPath(), []byte(previous), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(
+		r.output,
+		[]byte("<html><body>partial count</body></html>"),
+		0o600,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Discard(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if r.Generation() != "" || r.Snapshot().Running {
+		t.Fatal("discarded renderer still owns the replay")
+	}
+	if err := r.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(r.ReportPath())
+	if err != nil || string(data) != previous {
+		t.Fatalf("discard replaced previous report: %q, %v", data, err)
+	}
+}
+
 func TestStopReportsFinalPublicationFailure(t *testing.T) {
 	r := newTestRenderer(t)
 	if err := os.Mkdir(r.ReportPath(), 0o700); err != nil {

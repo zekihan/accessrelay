@@ -110,7 +110,7 @@ func (r *Renderer) Start(ctx context.Context, generation string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := r.stopLocked(ctx); err != nil {
+	if err := r.stopLocked(ctx, true); err != nil {
 		return err
 	}
 	return r.startLocked(ctx, generation)
@@ -128,7 +128,7 @@ func (r *Renderer) StartFeed(ctx context.Context, generation string, feed *Feed)
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if err := r.stopLocked(ctx); err != nil {
+	if err := r.stopLocked(ctx, true); err != nil {
 		return err
 	}
 	if err := r.startLocked(ctx, generation); err != nil {
@@ -256,7 +256,7 @@ func (r *Renderer) startLocked(ctx context.Context, generation string) error {
 	r.startedAt = time.Now()
 	// Ownership transfers only after the old child has been reaped and the new child has started.
 	if atomicFile(filepath.Join(r.Config.RuntimeDir, "consumer"), []byte(generation+"\n")) != nil {
-		if stopErr := r.stopLocked(ctx); stopErr != nil {
+		if stopErr := r.stopLocked(ctx, false); stopErr != nil {
 			return errors.New("renderer_handoff")
 		}
 		return errors.New("renderer_handoff")
@@ -297,7 +297,7 @@ func (r *Renderer) failedLocked(reason string) {
 	r.backoff = min(60*time.Second, r.backoff*2)
 }
 
-func (r *Renderer) stopLocked(ctx context.Context) error {
+func (r *Renderer) stopLocked(ctx context.Context, publish bool) error {
 	r.initialization.Finish(false)
 	// Resume a suspended child so it can handle the interrupt.
 	r.throttle.stop()
@@ -342,10 +342,10 @@ func (r *Renderer) stopLocked(ctx context.Context) error {
 		}
 	}
 	stopErr := r.stopDiagnosticsLocked()
-	// GoAccess writes its last HTML snapshot on graceful exit. A child stopped
-	// before its streamed replay was complete has only seen part of it.
-	if data, err := completeFile(r.output, r.Config.Limits.MaxReportBytes); err == nil && complete {
-		if atomicFile(r.ReportPath(), annotate(data)) != nil && stopErr == nil {
+	// A well-formed exit report can still describe only a prefix of the input.
+	if publish && complete {
+		data, err := completeFile(r.output, r.Config.Limits.MaxReportBytes)
+		if err == nil && atomicFile(r.ReportPath(), annotate(data)) != nil && stopErr == nil {
 			stopErr = errors.New("report_publication")
 			r.status.Error = stopErr.Error()
 		}
@@ -414,7 +414,14 @@ func (r *Renderer) stopDiagnosticsLocked() error {
 func (r *Renderer) Stop(ctx context.Context) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.stopLocked(ctx)
+	return r.stopLocked(ctx, true)
+}
+
+// Discard reaps a failed replay's consumer without publishing its exit report.
+func (r *Renderer) Discard(ctx context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stopLocked(ctx, false)
 }
 
 func (r *Renderer) Run(ctx context.Context) {
@@ -458,7 +465,7 @@ func (r *Renderer) tick(ctx context.Context) {
 			return
 		}
 		if time.Since(started) >= r.initTimeout {
-			if stopErr := r.stopLocked(ctx); stopErr != nil {
+			if stopErr := r.stopLocked(ctx, true); stopErr != nil {
 				r.failedLocked("renderer_unready")
 				return
 			}

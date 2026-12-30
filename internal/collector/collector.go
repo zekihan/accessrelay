@@ -30,6 +30,7 @@ type Backend interface {
 type Consumer interface {
 	Start(ctx context.Context, generation string) error
 	Stop(ctx context.Context) error
+	Discard(ctx context.Context) error
 	NeedsReplay() bool
 	Generation() string
 	Snapshot() renderer.Snapshot
@@ -371,7 +372,7 @@ func (c *Collector) rotate(ctx context.Context) (err error) {
 		if !completed {
 			// A streaming consumer must release the generation before removal.
 			if streamed != nil && streamed.started {
-				if err := c.Consumer.Stop(ctx); err != nil {
+				if err := c.Consumer.Discard(ctx); err != nil {
 					streamed.failed = true
 				}
 			}
@@ -462,7 +463,9 @@ func (c *Collector) Export(ctx context.Context) error {
 		c.clearRenderFailure()
 		return nil
 	}
-	if c.Consumer.Generation() == "" {
+	// The initial HTML must describe the synced full replay. Queue changes in
+	// SQLite until that snapshot is published, even if collection has resumed.
+	if c.Consumer.Generation() == "" || !c.Consumer.Snapshot().Ready {
 		return nil
 	}
 	path := filepath.Join(c.Config.RuntimeDir, "generations", c.Generation, "access.log")
@@ -495,7 +498,7 @@ func (c *Collector) Export(ctx context.Context) error {
 	if err != nil {
 		c.dirty = true
 		c.recordRenderFailure(errors.New("export_failed"))
-		if err := c.Consumer.Stop(ctx); err != nil {
+		if err := c.Consumer.Discard(ctx); err != nil {
 			c.renderFailure = "export_failed"
 		}
 		return errors.New("export_failed")
