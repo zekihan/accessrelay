@@ -2,6 +2,7 @@
 package collector
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -87,6 +88,9 @@ type Status struct {
 	CommittedWindows             uint64      `json:"committedWindows"`
 	CommittedBytes               uint64      `json:"committedBytes"`
 	ExportFailures               uint64      `json:"exportFailures"`
+
+	cursorNS      int64
+	forwardFailed bool
 }
 type Collector struct {
 	Config                       config.Config
@@ -101,6 +105,7 @@ type Collector struct {
 	nextPoll, timeReconcile      time.Time
 	reconcileStart, reconcileEnd int64
 	failure                      string
+	forwardFailure               string
 	renderFailure                string
 	renderRetry                  time.Time
 	renderBackoff                time.Duration
@@ -168,6 +173,30 @@ func HistoryStart(now time.Time, days int) int64 {
 		UnixNano()
 }
 func (c *Collector) Snapshot() Status { c.mu.RLock(); defer c.mu.RUnlock(); return c.status }
+
+// SnapshotAt updates time-dependent fields even while a query is in progress.
+func (c *Collector) SnapshotAt(now time.Time) Status {
+	s := c.Snapshot()
+	s.updateTime(now, c.Config.Collection)
+	return s
+}
+
+func (s *Status) updateTime(now time.Time, collection config.Collection) {
+	s.Heartbeat = float64(now.UnixNano()) / 1e9
+	threshold := config.Duration(collection.StaleAfter).Seconds()
+	s.Stale = s.LastSuccessfulQuery == nil || s.Heartbeat-*s.LastSuccessfulQuery > threshold
+	s.LagSeconds = nil
+	if s.cursorNS == 0 {
+		return
+	}
+	lag := max(0, now.Sub(time.Unix(0, s.cursorNS)).Seconds())
+	s.LagSeconds = &lag
+	// Historical queries update last_success without moving the forward cursor.
+	if s.forwardFailed && lag > config.Duration(collection.IngestionDelay).Seconds()+threshold {
+		s.Stale = true
+	}
+}
+
 func (c *Collector) progress() {
 	c.mu.Lock()
 	c.lastLoop = time.Now()
@@ -218,26 +247,19 @@ func (c *Collector) Refresh(ctx context.Context, now time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := &c.status
-	s.Heartbeat = float64(now.UnixNano()) / 1e9
 	s.Initialized = c.Generation != ""
 	s.LastSuccessfulQuery = last
-	s.Stale = last == nil ||
-		s.Heartbeat-*last > config.Duration(c.Config.Collection.StaleAfter).Seconds()
+	s.cursorNS = cursor
 	s.Cursor = nil
-	s.LagSeconds = nil
 	if cursor != 0 {
 		stamp := source.Timestamp(cursor)
-		lag := max(0, now.Sub(time.Unix(0, cursor)).Seconds())
 		s.Cursor = &stamp
-		s.LagSeconds = &lag
 	}
+	s.forwardFailed = c.forwardFailure != ""
+	s.updateTime(now, c.Config.Collection)
 	s.Error = nil
-	if c.failure != "" {
-		e := c.failure
-		s.Error = &e
-	} else if c.renderFailure != "" {
-		e := c.renderFailure
-		s.Error = &e
+	if failure := cmp.Or(c.failure, c.forwardFailure, c.renderFailure); failure != "" {
+		s.Error = &failure
 	}
 	s.SkippedOperationalLastWindow = c.status.SkippedOperationalLastWindow
 	s.DatabaseBytes = size
@@ -710,6 +732,7 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (bool, error) {
 		}
 		if err := c.Window(ctx, start, end, true); err != nil {
 			if _, ok := errors.AsType[postCommitRenderError](err); !ok {
+				c.forwardFailure = err.Error()
 				c.reconcileTurn = c.reconcileEnd != 0
 				c.forwardTurn = false
 				return false, err
@@ -717,6 +740,7 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (bool, error) {
 		}
 		c.nextPoll = now.Add(config.Duration(c.Config.Collection.PollInterval))
 		c.failure = ""
+		c.forwardFailure = ""
 		c.reconcileTurn = c.reconcileEnd != 0
 		c.forwardTurn = false
 		return target-end > size, nil

@@ -130,6 +130,10 @@ complete report stays available while the collector rebuilds from SQLite.
   availability and framing without printing connection credentials. The cursor
   remains before the failed window. Oversized/timeout windows split; failures at
   the minimum size require increasing limits or fixing the backend/record.
+  Successful historical queries update `lastSuccessfulQuery` while a failed
+  forward poll remains visible until forward polling succeeds. During that
+  failure, status also reports stale data when cursor lag exceeds
+  `ingestionDelay` plus `staleAfter`.
 - `database_transaction`, `database_integrity`, `database_format`: retain the
   store, check filesystem health, and use an isolated backup for diagnosis.
 - `database_checkpoint`: SQLite could not finish truncating the WAL. An active
