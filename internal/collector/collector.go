@@ -6,7 +6,6 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -123,28 +122,15 @@ func New(c config.Config, backend Backend, consumer Consumer) (*Collector, error
 	s, err := store.OpenWithOptions(
 		c.StateDir,
 		store.Options{
-			MmapBytes:      c.Database.MmapBytes,
-			DeferIntegrity: c.Database.BackgroundIntegrity(),
-			ReplayPrefetch: c.Database.ReplayPrefetch,
-			Synchronous:    c.Database.Synchronous,
+			MaxDatabaseBytes: c.Limits.MaxDatabaseBytes,
+			MmapBytes:        c.Database.MmapBytes,
+			DeferIntegrity:   c.Database.BackgroundIntegrity(),
+			ReplayPrefetch:   c.Database.ReplayPrefetch,
+			Synchronous:      c.Database.Synchronous,
 		},
 	)
 	if err != nil {
 		return nil, err
-	}
-	var pageSize int64
-	if s.DB.QueryRowContext(context.Background(), `PRAGMA page_size`).Scan(&pageSize) != nil ||
-		pageSize <= 0 {
-		_ = s.Close()
-		return nil, errors.New("database_format")
-	}
-	requestedPageCount := c.Limits.MaxDatabaseBytes / pageSize
-	var effectivePageCount int64
-	if err = s.DB.QueryRowContext(context.Background(), fmt.Sprintf("PRAGMA max_page_count=%d", requestedPageCount)).
-		Scan(&effectivePageCount); err != nil ||
-		effectivePageCount != requestedPageCount {
-		_ = s.Close()
-		return nil, errors.New("database_limit")
 	}
 	if err := bindSources(s.DB, c.Collection); err != nil {
 		_ = s.Close()

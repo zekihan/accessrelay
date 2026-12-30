@@ -42,6 +42,8 @@ type Store struct {
 
 type Options struct {
 	MmapBytes int64
+	// MaxDatabaseBytes bounds the writer's page count. Zero leaves it unset.
+	MaxDatabaseBytes int64
 	// DeferIntegrity skips the blocking quick_check during Open. The caller
 	// must run Verify before relying on the database being intact.
 	DeferIntegrity bool
@@ -60,7 +62,8 @@ func Open(dir string) (*Store, error) {
 func OpenWithOptions(dir string, options Options) (s *Store, err error) {
 	opening := telemetry.Start("database_open")
 	defer func() { opening.Finish(err == nil) }()
-	if options.MmapBytes < 0 || options.MmapBytes > 2<<30 || options.ReplayPrefetch < 0 ||
+	if options.MaxDatabaseBytes < 0 || options.MmapBytes < 0 || options.MmapBytes > 2<<30 ||
+		options.ReplayPrefetch < 0 ||
 		options.ReplayPrefetch > 64 {
 		return nil, errors.New("configuration_database")
 	}
@@ -97,13 +100,9 @@ func OpenWithOptions(dir string, options Options) (s *Store, err error) {
 		"busy_timeout(5000)", "journal_size_limit(8388608)",
 		fmt.Sprintf("mmap_size(%d)", options.MmapBytes),
 	}}.Encode()
-	s.DB, err = sql.Open("sqlite", dsn.String())
+	s.DB, err = openWriter(context.Background(), dsn, options.MaxDatabaseBytes)
 	if err != nil {
-		return nil, errors.New("database_open")
-	}
-	s.DB.SetMaxOpenConns(1)
-	if err = s.DB.PingContext(context.Background()); err != nil {
-		return s, errors.New("database_open")
+		return s, err
 	}
 	var version int
 	if err = s.DB.QueryRowContext(context.Background(), `PRAGMA user_version`).
@@ -163,6 +162,52 @@ func OpenWithOptions(dir string, options Options) (s *Store, err error) {
 		return s, err
 	}
 	return s, nil
+}
+
+func openWriter(ctx context.Context, dsn url.URL, maxBytes int64) (*sql.DB, error) {
+	var limit int64
+	if maxBytes > 0 {
+		// Read the inherited page size before building the writer DSN. Setting
+		// max_page_count only on the first connection loses the cap on reconnect.
+		probe, err := sql.Open("sqlite", dsn.String())
+		if err != nil {
+			return nil, errors.New("database_open")
+		}
+		defer func() { _ = probe.Close() }()
+		if probe.PingContext(ctx) != nil {
+			return nil, errors.New("database_open")
+		}
+		var pageSize int64
+		if probe.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize) != nil || pageSize <= 0 {
+			return nil, errors.New("database_format")
+		}
+		limit = maxBytes / pageSize
+		if limit == 0 {
+			return nil, errors.New("database_limit")
+		}
+		params := dsn.Query()
+		params.Add("_pragma", fmt.Sprintf("max_page_count(%d)", limit))
+		dsn.RawQuery = params.Encode()
+	}
+	db, err := sql.Open("sqlite", dsn.String())
+	if err != nil {
+		return nil, errors.New("database_open")
+	}
+	db.SetMaxOpenConns(1)
+	if db.PingContext(ctx) != nil {
+		_ = db.Close()
+		return nil, errors.New("database_open")
+	}
+	if limit > 0 {
+		// SQLite clamps the limit to at least the file's current high-water mark.
+		var effective int64
+		if db.QueryRowContext(ctx, "PRAGMA max_page_count").Scan(&effective) != nil ||
+			effective != limit {
+			_ = db.Close()
+			return nil, errors.New("database_limit")
+		}
+	}
+	return db, nil
 }
 
 func quickCheck(ctx context.Context, db *sql.DB) (err error) {
