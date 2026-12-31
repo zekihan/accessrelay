@@ -45,8 +45,9 @@ func (r *consumer) Stop(_ context.Context) error {
 	r.ready = false
 	return nil
 }
-func (r *consumer) NeedsReplay() bool  { return r.generation == "" }
-func (r *consumer) Generation() string { return r.generation }
+func (r *consumer) Discard(ctx context.Context) error { return r.Stop(ctx) }
+func (r *consumer) NeedsReplay() bool                 { return r.generation == "" }
+func (r *consumer) Generation() string                { return r.generation }
 func (r *consumer) Snapshot() renderer.Snapshot {
 	return renderer.Snapshot{Ready: r.ready, Running: r.ready}
 }
@@ -673,6 +674,66 @@ func TestFailedReconciliationYieldsToForwardPolling(t *testing.T) {
 	}
 	if len(backend.calls) != 2 || backend.calls[1][0] != cursor {
 		t.Fatal("forward window did not get the next turn", backend.calls, cursor)
+	}
+}
+
+func TestReconciliationDoesNotHideForwardFailure(t *testing.T) {
+	for _, lag := range []time.Duration{time.Minute, 3 * time.Hour} {
+		t.Run(lag.String(), func(t *testing.T) {
+			f := newFixture(t)
+			f.c.Config.Report.HistoryDays = 2
+			now := time.Now().UTC()
+			cursor := now.Add(-lag).UnixNano()
+			if err := f.c.Store.Put("cursor", cursor); err != nil {
+				t.Fatal(err)
+			}
+			// The first tick starts a historical scan. Fail the next forward
+			// poll, then let the next window of the scan succeed.
+			if _, err := f.c.Tick(t.Context(), now); err != nil {
+				t.Fatal(err)
+			}
+			backend := &failFirstBackend{Backend: f.client}
+			f.c.Backend = backend
+			_, err := f.c.Tick(t.Context(), now)
+			if err == nil || err.Error() != "backend_request" || backend.calls[0][1] <= cursor {
+				t.Fatalf("forward poll = %v, calls = %v", err, backend.calls)
+			}
+			f.c.failure = err.Error() // Run records the last tick error.
+			if _, err = f.c.Tick(t.Context(), now); err != nil {
+				t.Fatal(err)
+			}
+			if err = f.c.Refresh(t.Context(), now); err != nil {
+				t.Fatal(err)
+			}
+			s := f.c.Snapshot()
+			if s.Cursor == nil || *s.Cursor != source.Timestamp(cursor) ||
+				s.LastSuccessfulQuery == nil || backend.calls[1][1] > cursor {
+				t.Fatal("expected a successful historical query with an unchanged cursor")
+			}
+			if s.Error == nil || *s.Error != "backend_request" || s.Stale != (lag == 3*time.Hour) {
+				t.Errorf("after reconciliation: error=%v stale=%t lag=%s", s.Error, s.Stale, lag)
+			}
+			if lag == time.Minute {
+				// The poll is late after the 30s ingestion delay plus 2m grace,
+				// even if the historical query itself was less than 2m ago.
+				deadline := now.Add(90 * time.Second)
+				if f.c.SnapshotAt(deadline).Stale ||
+					!f.c.SnapshotAt(deadline.Add(time.Second)).Stale {
+					t.Error("status did not expire at the forward cursor deadline")
+				}
+			}
+			if _, err = f.c.Tick(t.Context(), now); err != nil {
+				t.Fatal(err)
+			}
+			if err = f.c.Refresh(t.Context(), now); err != nil {
+				t.Fatal(err)
+			}
+			recovered := f.c.Snapshot()
+			if recovered.Error != nil || recovered.Stale || recovered.Cursor == nil ||
+				*recovered.Cursor == *s.Cursor {
+				t.Fatal("successful forward poll did not restore collection status")
+			}
+		})
 	}
 }
 

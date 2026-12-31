@@ -2,11 +2,11 @@
 package collector
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -31,6 +31,7 @@ type Backend interface {
 type Consumer interface {
 	Start(ctx context.Context, generation string) error
 	Stop(ctx context.Context) error
+	Discard(ctx context.Context) error
 	NeedsReplay() bool
 	Generation() string
 	Snapshot() renderer.Snapshot
@@ -87,6 +88,9 @@ type Status struct {
 	CommittedWindows             uint64      `json:"committedWindows"`
 	CommittedBytes               uint64      `json:"committedBytes"`
 	ExportFailures               uint64      `json:"exportFailures"`
+
+	cursorNS      int64
+	forwardFailed bool
 }
 type Collector struct {
 	Config                       config.Config
@@ -96,11 +100,13 @@ type Collector struct {
 	Generation                   string
 	exported                     int64
 	dirty                        bool
+	refreshOnReady               bool
 	cutoff                       int64
 	exclusionApplied             bool
 	nextPoll, timeReconcile      time.Time
 	reconcileStart, reconcileEnd int64
 	failure                      string
+	forwardFailure               string
 	renderFailure                string
 	renderRetry                  time.Time
 	renderBackoff                time.Duration
@@ -123,28 +129,15 @@ func New(c config.Config, backend Backend, consumer Consumer) (*Collector, error
 	s, err := store.OpenWithOptions(
 		c.StateDir,
 		store.Options{
-			MmapBytes:      c.Database.MmapBytes,
-			DeferIntegrity: c.Database.BackgroundIntegrity(),
-			ReplayPrefetch: c.Database.ReplayPrefetch,
-			Synchronous:    c.Database.Synchronous,
+			MaxDatabaseBytes: c.Limits.MaxDatabaseBytes,
+			MmapBytes:        c.Database.MmapBytes,
+			DeferIntegrity:   c.Database.BackgroundIntegrity(),
+			ReplayPrefetch:   c.Database.ReplayPrefetch,
+			Synchronous:      c.Database.Synchronous,
 		},
 	)
 	if err != nil {
 		return nil, err
-	}
-	var pageSize int64
-	if s.DB.QueryRowContext(context.Background(), `PRAGMA page_size`).Scan(&pageSize) != nil ||
-		pageSize <= 0 {
-		_ = s.Close()
-		return nil, errors.New("database_format")
-	}
-	requestedPageCount := c.Limits.MaxDatabaseBytes / pageSize
-	var effectivePageCount int64
-	if err = s.DB.QueryRowContext(context.Background(), fmt.Sprintf("PRAGMA max_page_count=%d", requestedPageCount)).
-		Scan(&effectivePageCount); err != nil ||
-		effectivePageCount != requestedPageCount {
-		_ = s.Close()
-		return nil, errors.New("database_limit")
 	}
 	if err := bindSources(s.DB, c.Collection); err != nil {
 		_ = s.Close()
@@ -181,6 +174,30 @@ func HistoryStart(now time.Time, days int) int64 {
 		UnixNano()
 }
 func (c *Collector) Snapshot() Status { c.mu.RLock(); defer c.mu.RUnlock(); return c.status }
+
+// SnapshotAt updates time-dependent fields even while a query is in progress.
+func (c *Collector) SnapshotAt(now time.Time) Status {
+	s := c.Snapshot()
+	s.updateTime(now, c.Config.Collection)
+	return s
+}
+
+func (s *Status) updateTime(now time.Time, collection config.Collection) {
+	s.Heartbeat = float64(now.UnixNano()) / 1e9
+	threshold := config.Duration(collection.StaleAfter).Seconds()
+	s.Stale = s.LastSuccessfulQuery == nil || s.Heartbeat-*s.LastSuccessfulQuery > threshold
+	s.LagSeconds = nil
+	if s.cursorNS == 0 {
+		return
+	}
+	lag := max(0, now.Sub(time.Unix(0, s.cursorNS)).Seconds())
+	s.LagSeconds = &lag
+	// Historical queries update last_success without moving the forward cursor.
+	if s.forwardFailed && lag > config.Duration(collection.IngestionDelay).Seconds()+threshold {
+		s.Stale = true
+	}
+}
+
 func (c *Collector) progress() {
 	c.mu.Lock()
 	c.lastLoop = time.Now()
@@ -231,26 +248,19 @@ func (c *Collector) Refresh(ctx context.Context, now time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	s := &c.status
-	s.Heartbeat = float64(now.UnixNano()) / 1e9
 	s.Initialized = c.Generation != ""
 	s.LastSuccessfulQuery = last
-	s.Stale = last == nil ||
-		s.Heartbeat-*last > config.Duration(c.Config.Collection.StaleAfter).Seconds()
+	s.cursorNS = cursor
 	s.Cursor = nil
-	s.LagSeconds = nil
 	if cursor != 0 {
 		stamp := source.Timestamp(cursor)
-		lag := max(0, now.Sub(time.Unix(0, cursor)).Seconds())
 		s.Cursor = &stamp
-		s.LagSeconds = &lag
 	}
+	s.forwardFailed = c.forwardFailure != ""
+	s.updateTime(now, c.Config.Collection)
 	s.Error = nil
-	if c.failure != "" {
-		e := c.failure
-		s.Error = &e
-	} else if c.renderFailure != "" {
-		e := c.renderFailure
-		s.Error = &e
+	if failure := cmp.Or(c.failure, c.forwardFailure, c.renderFailure); failure != "" {
+		s.Error = &failure
 	}
 	s.SkippedOperationalLastWindow = c.status.SkippedOperationalLastWindow
 	s.DatabaseBytes = size
@@ -355,9 +365,15 @@ func ownedGenerationName(name string) bool {
 	return true
 }
 
-func (c *Collector) rotate(ctx context.Context) (err error) {
+func (c *Collector) rotate(ctx context.Context, refresh bool) (err error) {
 	replay := telemetry.Start("replay_build")
-	defer func() { replay.Finish(err == nil) }()
+	defer func() {
+		replay.Finish(err == nil)
+		if err != nil {
+			c.dirty = true
+			c.recordRenderFailure(err)
+		}
+	}()
 	// Stop before snapshotting: the old consumer must never see a partially rebuilt replay.
 	if err := c.Consumer.Stop(ctx); err != nil {
 		return err
@@ -385,7 +401,7 @@ func (c *Collector) rotate(ctx context.Context) (err error) {
 		if !completed {
 			// A streaming consumer must release the generation before removal.
 			if streamed != nil && streamed.started {
-				if err := c.Consumer.Stop(ctx); err != nil {
+				if err := c.Consumer.Discard(ctx); err != nil {
 					streamed.failed = true
 				}
 			}
@@ -433,6 +449,8 @@ func (c *Collector) rotate(ctx context.Context) (err error) {
 	c.Generation = generation
 	c.exported = seq
 	c.dirty = false
+	c.refreshOnReady = !refresh && !c.Consumer.Snapshot().Ready
+	c.clearRenderFailure()
 	completed = true
 	return nil
 }
@@ -468,16 +486,26 @@ func (c *Collector) Export(ctx context.Context) error {
 		if !needsReplay && c.Consumer.Generation() == "" {
 			return nil
 		}
-		err := c.rotate(ctx)
+		return c.rotate(ctx, false)
+	}
+	// The initial HTML must describe the synced full replay. Queue changes in
+	// SQLite until that snapshot is published, even if collection has resumed.
+	if c.Consumer.Generation() == "" || !c.Consumer.Snapshot().Ready {
+		return nil
+	}
+	if c.refreshOnReady {
+		// GoAccess only sends appends over WebSocket. Rebuild the HTML once
+		// for changes queued during startup, then resume normal appends even
+		// if more windows commit while the replacement starts.
+		latest, err := c.Store.LatestContext(ctx)
 		if err != nil {
 			c.recordRenderFailure(err)
 			return err
 		}
-		c.clearRenderFailure()
-		return nil
-	}
-	if c.Consumer.Generation() == "" {
-		return nil
+		c.refreshOnReady = false
+		if latest > c.exported {
+			return c.rotate(ctx, true)
+		}
 	}
 	path := filepath.Join(c.Config.RuntimeDir, "generations", c.Generation, "access.log")
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
@@ -509,7 +537,7 @@ func (c *Collector) Export(ctx context.Context) error {
 	if err != nil {
 		c.dirty = true
 		c.recordRenderFailure(errors.New("export_failed"))
-		if err := c.Consumer.Stop(ctx); err != nil {
+		if err := c.Consumer.Discard(ctx); err != nil {
 			c.renderFailure = "export_failed"
 		}
 		return errors.New("export_failed")
@@ -721,6 +749,7 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (bool, error) {
 		}
 		if err := c.Window(ctx, start, end, true); err != nil {
 			if _, ok := errors.AsType[postCommitRenderError](err); !ok {
+				c.forwardFailure = err.Error()
 				c.reconcileTurn = c.reconcileEnd != 0
 				c.forwardTurn = false
 				return false, err
@@ -728,6 +757,7 @@ func (c *Collector) Tick(ctx context.Context, now time.Time) (bool, error) {
 		}
 		c.nextPoll = now.Add(config.Duration(c.Config.Collection.PollInterval))
 		c.failure = ""
+		c.forwardFailure = ""
 		c.reconcileTurn = c.reconcileEnd != 0
 		c.forwardTurn = false
 		return target-end > size, nil

@@ -20,7 +20,6 @@ import (
 
 	"github.com/zekihan/accessrelay/internal/collector"
 	"github.com/zekihan/accessrelay/internal/renderer"
-	"github.com/zekihan/accessrelay/internal/source"
 )
 
 func MetricsHandler(
@@ -44,7 +43,7 @@ func MetricsHandler(
 		queries, retries, committedWindows, responseBytes, exportFailures, rendererRestarts uint64
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		s := c.Snapshot()
+		s := c.SnapshotAt(time.Now())
 		rs := r.Snapshot()
 		previous.Lock()
 		queries.Add(delta(s.Queries, previous.queries))
@@ -58,10 +57,8 @@ func MetricsHandler(
 		previous.exportFailures, previous.rendererRestarts = s.ExportFailures, rs.Restarts
 		previous.Unlock()
 		lagSeconds := 0.0
-		if s.Cursor != nil {
-			if ns, err := source.ParseTimestamp(*s.Cursor); err == nil {
-				lagSeconds = max(0, time.Since(time.Unix(0, ns)).Seconds())
-			}
+		if s.LagSeconds != nil {
+			lagSeconds = *s.LagSeconds
 		}
 		lag.Set(lagSeconds)
 		if rs.Ready {
@@ -118,16 +115,7 @@ func Handler(c *collector.Collector, r *renderer.Renderer) http.Handler {
 		serveReport(w, req, r.ReportPath())
 	})
 	mux.HandleFunc("/status.json", func(w http.ResponseWriter, _ *http.Request) {
-		s := c.Snapshot()
-		s.Heartbeat = float64(time.Now().UnixNano()) / 1e9
-		s.Stale = s.LastSuccessfulQuery == nil ||
-			s.Heartbeat-*s.LastSuccessfulQuery > configStale(c)
-		if s.Cursor != nil {
-			if ns, err := source.ParseTimestamp(*s.Cursor); err == nil {
-				lag := max(0, time.Since(time.Unix(0, ns)).Seconds())
-				s.LagSeconds = &lag
-			}
-		}
+		s := c.SnapshotAt(time.Now())
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		if err := json.NewEncoder(w).Encode(struct {
@@ -226,14 +214,6 @@ func delta(current, previous uint64) int {
 		return math.MaxInt
 	}
 	return int(d)
-}
-
-func configStale(c *collector.Collector) float64 {
-	d, err := time.ParseDuration(c.Config.Collection.StaleAfter)
-	if err != nil {
-		return 0
-	}
-	return d.Seconds()
 }
 
 func serveReport(w http.ResponseWriter, r *http.Request, path string) {
