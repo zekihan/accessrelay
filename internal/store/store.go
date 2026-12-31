@@ -478,10 +478,17 @@ func (s *Store) Counts() (int64, int64, error) {
 }
 
 func (s *Store) Latest() (int64, error) {
+	return s.LatestContext(context.Background())
+}
+
+// LatestContext returns the last committed replay sequence.
+func (s *Store) LatestContext(ctx context.Context) (int64, error) {
 	var seq int64
-	err := s.DB.QueryRowContext(context.Background(), `SELECT COALESCE(MAX(seq),0) FROM changes`).
-		Scan(&seq)
-	return seq, err
+	if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq),0) FROM changes`).
+		Scan(&seq); err != nil {
+		return 0, storageError(ctx, "export_database")
+	}
+	return seq, nil
 }
 
 func (s *Store) Export(

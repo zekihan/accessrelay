@@ -100,6 +100,7 @@ type Collector struct {
 	Generation                   string
 	exported                     int64
 	dirty                        bool
+	refreshOnReady               bool
 	cutoff                       int64
 	exclusionApplied             bool
 	nextPoll, timeReconcile      time.Time
@@ -364,9 +365,15 @@ func ownedGenerationName(name string) bool {
 	return true
 }
 
-func (c *Collector) rotate(ctx context.Context) (err error) {
+func (c *Collector) rotate(ctx context.Context, refresh bool) (err error) {
 	replay := telemetry.Start("replay_build")
-	defer func() { replay.Finish(err == nil) }()
+	defer func() {
+		replay.Finish(err == nil)
+		if err != nil {
+			c.dirty = true
+			c.recordRenderFailure(err)
+		}
+	}()
 	// Stop before snapshotting: the old consumer must never see a partially rebuilt replay.
 	if err := c.Consumer.Stop(ctx); err != nil {
 		return err
@@ -442,6 +449,8 @@ func (c *Collector) rotate(ctx context.Context) (err error) {
 	c.Generation = generation
 	c.exported = seq
 	c.dirty = false
+	c.refreshOnReady = !refresh && !c.Consumer.Snapshot().Ready
+	c.clearRenderFailure()
 	completed = true
 	return nil
 }
@@ -477,18 +486,26 @@ func (c *Collector) Export(ctx context.Context) error {
 		if !needsReplay && c.Consumer.Generation() == "" {
 			return nil
 		}
-		err := c.rotate(ctx)
-		if err != nil {
-			c.recordRenderFailure(err)
-			return err
-		}
-		c.clearRenderFailure()
-		return nil
+		return c.rotate(ctx, false)
 	}
 	// The initial HTML must describe the synced full replay. Queue changes in
 	// SQLite until that snapshot is published, even if collection has resumed.
 	if c.Consumer.Generation() == "" || !c.Consumer.Snapshot().Ready {
 		return nil
+	}
+	if c.refreshOnReady {
+		// GoAccess only sends appends over WebSocket. Rebuild the HTML once
+		// for changes queued during startup, then resume normal appends even
+		// if more windows commit while the replacement starts.
+		latest, err := c.Store.LatestContext(ctx)
+		if err != nil {
+			c.recordRenderFailure(err)
+			return err
+		}
+		c.refreshOnReady = false
+		if latest > c.exported {
+			return c.rotate(ctx, true)
+		}
 	}
 	path := filepath.Join(c.Config.RuntimeDir, "generations", c.Generation, "access.log")
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)

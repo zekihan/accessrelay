@@ -118,9 +118,12 @@ separate slow database checks, retention, replay writes and renderer startup.
 Full and incremental replay use a bounded 256KiB output buffer. The buffer must
 flush successfully before the caller syncs the file and advances its exported
 sequence. Changes collected during the initial parse stay in SQLite until the
-renderer publishes its first snapshot. A failed append stops the renderer and
-discards its exit report, which can reflect only part of a window. The last
-complete report stays available while the collector rebuilds from SQLite.
+renderer publishes its first snapshot. If the replay sequence advanced during
+startup, the collector rebuilds once from SQLite to include those changes in
+the HTML. Changes arriving during that refresh use normal WebSocket updates
+so continuous traffic cannot cause repeated restarts. A failed append stops
+the renderer and discards its exit report, which can reflect only part of a
+window. The last complete report stays available during a rebuild.
 
 - `source_mismatch`: restore a bound cluster, namespace, container and format.
   Use separate state for an unrelated source.
